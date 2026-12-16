@@ -2,7 +2,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -13,6 +12,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.time.Duration;
 import java.time.Instant;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -27,12 +27,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class GoAffProSyncServiceTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
-    @BeforeEach
-    void resetRateWindow() {
-        // Das Stundenfenster ist prozessglobal und würde sonst zwischen Tests leaken
-        GoAffProSyncService.RateBudget.clearWindowForTests();
-    }
 
     private static void initDatabase(Path db) throws Exception {
         Method method = GoAffProSyncService.class.getDeclaredMethod("initDatabase", Path.class);
@@ -218,7 +212,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             service.runDiagnostics(config, "test-key", java.util.List.of("affiliates"));
@@ -257,7 +250,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             service.runDiagnostics(config, "test-key", java.util.List.of("traffic"));
@@ -308,7 +300,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             service.runSync(config, "test-key", "initial");
@@ -393,7 +384,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             GoAffProSyncService.SyncRunResult run = service.runSync(config, "test-key", "initial");
@@ -423,61 +413,161 @@ class GoAffProSyncServiceTest {
             assertFalse(warnungen.stream().anyMatch(w -> w.contains("Schutzlimit")),
                     "Drosselung darf keine Warnung sein: " + warnungen);
 
-            var status = service.status(config);
-            var budget = (java.util.Map<String, Object>) status.get("budget");
-            assertNotNull(budget);
-            assertTrue(((Number) budget.get("callsUsedLastHour")).intValue() > 0);
-            assertEquals(Boolean.FALSE, budget.get("waitingForBudget"));
+            assertNull(service.status(config).get("retryWait"), "Ohne Ablehnung durch GoAffPro wird nicht gewartet");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    // ── Tempo ───────────────────────────────────────────────────────────────────
+
+    /**
+     * Auf bestehenden Installationen stehen die alten Drosselwerte noch in den Einstellungen.
+     * Sie dürfen nichts mehr bremsen: Mit 10 Calls je Stunde hinge dieser Lauf stundenlang.
+     */
+    @Test
+    void gespeicherteDrosselwerteBremsenDenSyncNichtMehr(@TempDir Path tempDir) throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = fakeServer(exchange -> {
+            calls.incrementAndGet();
+            return new FakeResponse(200, "[]");
+        });
+        try {
+            Properties config = configFor(tempDir);
+            config.setProperty("goaffproSyncApiBase", fakeBase(server));
+            config.setProperty("goaffproSyncMaxCallsPerHour", "10");
+            config.setProperty("goaffproSyncMinCallSpacingMs", "60000");
+            config.setProperty("goaffproSyncSlidingWindowEnabled", "false");
+
+            assertTimeoutPreemptively(Duration.ofSeconds(20),
+                    () -> new GoAffProSyncService().runSync(config, "test-key", "initial"));
+            assertTrue(calls.get() > 10, "Der Test braucht mehr Calls als das alte Limit, waren aber " + calls.get());
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void slidingWindowAllowsBurstAndLegacyEnforcesSpacing() throws Exception {
-        GoAffProSyncService.RateBudget burst = new GoAffProSyncService.RateBudget(10, 0, true);
-        long start = System.currentTimeMillis();
-        for (int i = 0; i < 5; i++) burst.beforeCall();
-        assertTrue(System.currentTimeMillis() - start < 1000, "Burst-Calls dürfen nicht warten");
-        assertEquals(5, burst.callsInLastHour());
-        assertEquals(5, burst.burstAvailableNow());
+    @SuppressWarnings("unchecked")
+    void abgelehnteAnfrageWirdWiederholtUndDieWartezeitAngezeigt(@TempDir Path tempDir) throws Exception {
+        AtomicInteger orderCalls = new AtomicInteger();
+        HttpServer server = fakeServer(exchange -> {
+            if (exchange.getRequestURI().getPath().equals("/v1/admin/orders")) {
+                if (orderCalls.incrementAndGet() == 1) {
+                    exchange.getResponseHeaders().set("Retry-After", "2");
+                    return new FakeResponse(429, "{\"error\":\"Too many requests\"}");
+                }
+                return new FakeResponse(200, "{\"orders\":[{\"id\":\"o1\"}]}");
+            }
+            return new FakeResponse(200, "[]");
+        });
+        try {
+            Properties config = configFor(tempDir);
+            config.setProperty("goaffproSyncApiBase", fakeBase(server));
+            GoAffProSyncService service = new GoAffProSyncService();
+            service.startAsync(config, "test-key", "delta");
 
-        GoAffProSyncService.RateBudget.clearWindowForTests();
-        GoAffProSyncService.RateBudget full = new GoAffProSyncService.RateBudget(2, 0, true);
-        full.beforeCall();
-        full.beforeCall();
-        assertEquals(0, full.burstAvailableNow());
+            Map<String, Object> wartezeit = null;
+            Map<String, Object> status;
+            long ende = System.currentTimeMillis() + 30_000;
+            do {
+                Thread.sleep(20);
+                status = service.status(config);
+                if (wartezeit == null) wartezeit = (Map<String, Object>) status.get("retryWait");
+            } while (Boolean.TRUE.equals(status.get("running")) && System.currentTimeMillis() < ende);
 
-        GoAffProSyncService.RateBudget.clearWindowForTests();
-        GoAffProSyncService.RateBudget legacy = new GoAffProSyncService.RateBudget(3600000);
-        long legacyStart = System.currentTimeMillis();
-        legacy.beforeCall();
-        legacy.beforeCall();
-        assertTrue(System.currentTimeMillis() - legacyStart >= 250, "Legacy-Modus muss den Mindestabstand erzwingen");
+            assertEquals(Boolean.FALSE, status.get("running"), "Der Lauf muss nach der Wartezeit weitergehen");
+            assertNotNull(wartezeit, "Während GoAffPro ablehnt, muss die Oberfläche das anzeigen können");
+            assertEquals(429, wartezeit.get("httpCode"));
+            assertNull(status.get("retryWait"), "Nach dem Lauf steht keine Wartezeit mehr an");
+            assertEquals(2, orderCalls.get());
+            assertEquals(1, service.entities(config, "orders").size(), "Die Daten kommen mit dem zweiten Versuch");
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
-    void rateWindowSurvivesRunBoundaries() throws Exception {
-        GoAffProSyncService.RateBudget first = new GoAffProSyncService.RateBudget(100, 0, true);
-        first.beforeCall();
-        first.beforeCall();
-        GoAffProSyncService.RateBudget second = new GoAffProSyncService.RateBudget(100, 0, true);
-        assertEquals(2, second.callsInLastHour());
-        second.beforeCall();
-        assertEquals(3, second.callsInLastHour());
-        assertEquals(97, second.burstAvailableNow());
+    void abgelehnterDownloadWirdWiederholt(@TempDir Path tempDir) throws Exception {
+        // Downloads zählen ins selbe Minutenkontingent; ohne Wiederholung fehlte die Datei
+        AtomicInteger downloads = new AtomicInteger();
+        HttpServer[] serverRef = new HttpServer[1];
+        serverRef[0] = fakeServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/download/f1.pdf")) {
+                if (downloads.incrementAndGet() == 1) {
+                    exchange.getResponseHeaders().set("Retry-After", "1");
+                    return new FakeResponse(429, "{\"error\":\"Too many requests\"}");
+                }
+                return new FakeResponse(200, "PDF-BYTES");
+            }
+            if (path.equals("/v1/admin/files")) {
+                return new FakeResponse(200, "{\"files\":[{\"id\":\"f1\",\"url\":\"" + fakeBase(serverRef[0]) + "/download/f1.pdf\"}]}");
+            }
+            return new FakeResponse(200, "[]");
+        });
+        try {
+            Properties config = configFor(tempDir);
+            config.setProperty("goaffproSyncApiBase", fakeBase(serverRef[0]));
+
+            GoAffProSyncService.SyncRunResult run = new GoAffProSyncService().runSync(config, "test-key", "initial");
+
+            assertEquals(2, downloads.get());
+            assertEquals(1, run.downloaded);
+            assertFalse(run.warnings.stream().anyMatch(w -> w.contains("konnte nicht geladen werden")), run.warnings.toString());
+        } finally {
+            serverRef[0].stop(0);
+        }
     }
 
     @Test
-    void etaUsesBurstSemanticsWhenWindowFree() {
+    void langeSperreWirdGemeldetStattAbgesessen(@TempDir Path tempDir) throws Exception {
+        AtomicInteger orderCalls = new AtomicInteger();
+        HttpServer server = fakeServer(exchange -> {
+            if (exchange.getRequestURI().getPath().equals("/v1/admin/orders")) {
+                orderCalls.incrementAndGet();
+                exchange.getResponseHeaders().set("Retry-After", "3600");
+                return new FakeResponse(429, "{\"error\":\"Too many requests\"}");
+            }
+            return new FakeResponse(200, "[]");
+        });
+        try {
+            Properties config = configFor(tempDir);
+            config.setProperty("goaffproSyncApiBase", fakeBase(server));
+
+            GoAffProSyncService.SyncRunResult run = assertTimeoutPreemptively(Duration.ofSeconds(20),
+                    () -> new GoAffProSyncService().runSync(config, "test-key", "delta"));
+
+            assertEquals(1, orderCalls.get(), "Eine Stunde Wartezeit wird nicht abgesessen");
+            assertEquals("warning", run.status);
+            assertTrue(run.warnings.stream().anyMatch(w -> w.contains("Orders") && w.contains("429")), run.warnings.toString());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void wiederholungenNachAblehnungReichenBisInsNaechsteMinutenfenster() {
+        // GoAffPro zählt je Minute; kürzer gewartet schlügen alle Versuche fehl und Daten fehlten
+        long summe = 0;
+        for (int versuch = 1; versuch <= 3; versuch++) summe += GoAffProSyncService.retryWaitMillis(429, null, versuch);
+        assertTrue(summe >= 60_000, "Nur " + summe + " ms bis zum letzten Versuch");
+
+        assertEquals(5_000L, GoAffProSyncService.retryWaitMillis(429, "5", 1), "Die Vorgabe von GoAffPro gilt");
+        assertEquals(2_000L, GoAffProSyncService.retryWaitMillis(504, null, 1), "Serverfehler: kurz warten");
+        assertEquals(8_000L, GoAffProSyncService.retryWaitMillis(504, "morgen", 3), "Unlesbare Vorgabe zählt nicht");
+    }
+
+    @Test
+    void restzeitFolgtDemTatsaechlichenTempo() {
+        assertEquals(5L, GoAffProSyncService.SyncRunResult.etaSeconds(10, 20, 10.0), "20 Calls in 10 s: 10 weitere dauern 5 s");
+        assertEquals(10L, GoAffProSyncService.SyncRunResult.etaSeconds(10, 0, 3.0), "Ohne eigenes Tempo zählt der Erfahrungswert");
+
         GoAffProSyncService.SyncRunResult run = new GoAffProSyncService.SyncRunResult("initial");
-        run.callLimitPerHour = 60;
         run.estimatedTotalCalls = 10;
-        run.budget = new GoAffProSyncService.RateBudget(60, 1500, true);
-        assertEquals(15L, run.toStatusMap().get("etaSeconds"));
-
-        run.budget = null;
-        assertEquals(600L, run.toStatusMap().get("etaSeconds"));
+        run.apiCalls = 3;
+        run.currentEndpointApiCalls = 2;
+        assertEquals(5, run.toStatusMap().get("estimatedRemainingCalls"), "Calls des laufenden Endpoints zählen mit");
     }
 
     @Test
@@ -499,7 +589,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(serverRef[0]));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             service.runSync(config, "test-key", "initial");
@@ -527,7 +616,6 @@ class GoAffProSyncServiceTest {
         Properties config = new Properties();
         config.setProperty("goaffproSyncDataPath", tempDir.toString());
         config.setProperty("goaffproSyncApiBase", fakeBase(server));
-        config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
         config.setProperty("goaffproSyncPreflightProbe", "false");
         return config;
     }
@@ -758,7 +846,6 @@ class GoAffProSyncServiceTest {
             Properties config = new Properties();
             config.setProperty("goaffproSyncDataPath", tempDir.toString());
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             GoAffProSyncService.SyncRunResult run = service.runSync(config, "test-key", "initial");
@@ -1059,7 +1146,6 @@ class GoAffProSyncServiceTest {
         try {
             Properties config = configFor(tempDir);
             config.setProperty("goaffproSyncApiBase", fakeBase(server));
-            config.setProperty("goaffproSyncMaxCallsPerHour", "3600000");
 
             GoAffProSyncService service = new GoAffProSyncService();
             service.runSync(config, "test-key", "delta");

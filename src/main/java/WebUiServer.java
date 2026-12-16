@@ -686,15 +686,6 @@ public class WebUiServer {
         }
     }
 
-    private static String normalizeNonNegativeInteger(String raw, String fallback) {
-        try {
-            int value = Integer.parseInt(Objects.toString(raw, "").trim());
-            return String.valueOf(Math.max(0, value));
-        } catch (Exception e) {
-            return fallback;
-        }
-    }
-
     private static String normalizePositiveLong(String raw, String fallback) {
         try {
             long value = Long.parseLong(Objects.toString(raw, "").trim());
@@ -966,9 +957,6 @@ public class WebUiServer {
                 boolean goaffproSyncHourlyEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncHourlyEnabled"), "false"));
                 boolean goaffproSyncDeepEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDeepEnabled"), "false"));
                 boolean goaffproSyncAssetDownloadEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true"));
-                String goaffproSyncMaxCallsPerHour = Objects.toString(config.getProperty("goaffproSyncMaxCallsPerHour"), "60").trim();
-                boolean goaffproSyncSlidingWindowEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncSlidingWindowEnabled"), "true"));
-                String goaffproSyncMinCallSpacingMs = Objects.toString(config.getProperty("goaffproSyncMinCallSpacingMs"), "1500").trim();
                 boolean goaffproSyncDownloadSkipExistingEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true"));
                 boolean goaffproSyncDeltaDownloadsEnabled = Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false"));
                 String goaffproSyncDeltaLookbackDays = Objects.toString(config.getProperty("goaffproSyncDeltaLookbackDays"), "14").trim();
@@ -1036,9 +1024,6 @@ public class WebUiServer {
                 payload.put("goaffproSyncHourlyEnabled", goaffproSyncHourlyEnabled);
                 payload.put("goaffproSyncDeepEnabled", goaffproSyncDeepEnabled);
                 payload.put("goaffproSyncAssetDownloadEnabled", goaffproSyncAssetDownloadEnabled);
-                payload.put("goaffproSyncMaxCallsPerHour", goaffproSyncMaxCallsPerHour);
-                payload.put("goaffproSyncSlidingWindowEnabled", goaffproSyncSlidingWindowEnabled);
-                payload.put("goaffproSyncMinCallSpacingMs", goaffproSyncMinCallSpacingMs);
                 payload.put("goaffproSyncDownloadSkipExistingEnabled", goaffproSyncDownloadSkipExistingEnabled);
                 payload.put("goaffproSyncDeltaDownloadsEnabled", goaffproSyncDeltaDownloadsEnabled);
                 payload.put("goaffproSyncDeltaLookbackDays", goaffproSyncDeltaLookbackDays);
@@ -1105,9 +1090,6 @@ public class WebUiServer {
                     boolean goaffproSyncHourlyEnabled = body.has("goaffproSyncHourlyEnabled") && body.get("goaffproSyncHourlyEnabled").asBoolean(false);
                     boolean goaffproSyncDeepEnabled = body.has("goaffproSyncDeepEnabled") && body.get("goaffproSyncDeepEnabled").asBoolean(false);
                     boolean goaffproSyncAssetDownloadEnabled = !body.has("goaffproSyncAssetDownloadEnabled") || body.get("goaffproSyncAssetDownloadEnabled").asBoolean(true);
-                    String goaffproSyncMaxCallsPerHour = normalizePositiveInteger(asText(body, "goaffproSyncMaxCallsPerHour"), "60");
-                    boolean goaffproSyncSlidingWindowEnabled = !body.has("goaffproSyncSlidingWindowEnabled") || body.get("goaffproSyncSlidingWindowEnabled").asBoolean(true);
-                    String goaffproSyncMinCallSpacingMs = normalizeNonNegativeInteger(asText(body, "goaffproSyncMinCallSpacingMs"), "1500");
                     boolean goaffproSyncDownloadSkipExistingEnabled = !body.has("goaffproSyncDownloadSkipExistingEnabled") || body.get("goaffproSyncDownloadSkipExistingEnabled").asBoolean(true);
                     boolean goaffproSyncDeltaDownloadsEnabled = body.has("goaffproSyncDeltaDownloadsEnabled") && body.get("goaffproSyncDeltaDownloadsEnabled").asBoolean(false);
                     String goaffproSyncDeltaLookbackDays = normalizePositiveInteger(asText(body, "goaffproSyncDeltaLookbackDays"), "14");
@@ -1203,9 +1185,6 @@ public class WebUiServer {
                     config.setProperty("goaffproSyncHourlyEnabled", String.valueOf(goaffproSyncHourlyEnabled));
                     config.setProperty("goaffproSyncDeepEnabled", String.valueOf(goaffproSyncDeepEnabled));
                     config.setProperty("goaffproSyncAssetDownloadEnabled", String.valueOf(goaffproSyncAssetDownloadEnabled));
-                    config.setProperty("goaffproSyncMaxCallsPerHour", goaffproSyncMaxCallsPerHour);
-                    config.setProperty("goaffproSyncSlidingWindowEnabled", String.valueOf(goaffproSyncSlidingWindowEnabled));
-                    config.setProperty("goaffproSyncMinCallSpacingMs", goaffproSyncMinCallSpacingMs);
                     config.setProperty("goaffproSyncDownloadSkipExistingEnabled", String.valueOf(goaffproSyncDownloadSkipExistingEnabled));
                     config.setProperty("goaffproSyncDeltaDownloadsEnabled", String.valueOf(goaffproSyncDeltaDownloadsEnabled));
                     config.setProperty("goaffproSyncDeltaLookbackDays", goaffproSyncDeltaLookbackDays);
@@ -1276,9 +1255,6 @@ public class WebUiServer {
                     payload.put("goaffproSyncHourlyEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncHourlyEnabled"), "false")));
                     payload.put("goaffproSyncDeepEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDeepEnabled"), "false")));
                     payload.put("goaffproSyncAssetDownloadEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true")));
-                    payload.put("goaffproSyncMaxCallsPerHour", Objects.toString(config.getProperty("goaffproSyncMaxCallsPerHour"), "60"));
-                    payload.put("goaffproSyncSlidingWindowEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncSlidingWindowEnabled"), "true")));
-                    payload.put("goaffproSyncMinCallSpacingMs", Objects.toString(config.getProperty("goaffproSyncMinCallSpacingMs"), "1500"));
                     payload.put("goaffproSyncDownloadSkipExistingEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true")));
                     payload.put("goaffproSyncDeltaDownloadsEnabled", Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false")));
                     payload.put("goaffproSyncDeltaLookbackDays", Objects.toString(config.getProperty("goaffproSyncDeltaLookbackDays"), "14"));
@@ -9647,9 +9623,6 @@ public class WebUiServer {
         ui.setProperty("goaffproSyncHourlyEnabled", Objects.toString(source.getProperty("goaffproSyncHourlyEnabled"), "false"));
         ui.setProperty("goaffproSyncDeepEnabled", Objects.toString(source.getProperty("goaffproSyncDeepEnabled"), "false"));
         ui.setProperty("goaffproSyncAssetDownloadEnabled", Objects.toString(source.getProperty("goaffproSyncAssetDownloadEnabled"), "true"));
-        ui.setProperty("goaffproSyncMaxCallsPerHour", normalizePositiveInteger(Objects.toString(source.getProperty("goaffproSyncMaxCallsPerHour"), "60"), "60"));
-        ui.setProperty("goaffproSyncSlidingWindowEnabled", Objects.toString(source.getProperty("goaffproSyncSlidingWindowEnabled"), "true"));
-        ui.setProperty("goaffproSyncMinCallSpacingMs", normalizeNonNegativeInteger(Objects.toString(source.getProperty("goaffproSyncMinCallSpacingMs"), "1500"), "1500"));
         ui.setProperty("goaffproSyncDownloadSkipExistingEnabled", Objects.toString(source.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true"));
         ui.setProperty("goaffproSyncDeltaDownloadsEnabled", Objects.toString(source.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false"));
         ui.setProperty("goaffproSyncDeltaLookbackDays", normalizePositiveInteger(Objects.toString(source.getProperty("goaffproSyncDeltaLookbackDays"), "14"), "14"));
@@ -9780,9 +9753,6 @@ public class WebUiServer {
         config.setProperty("goaffproSyncHourlyEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncHourlyEnabled"), Objects.toString(config.getProperty("goaffproSyncHourlyEnabled"), "false")));
         config.setProperty("goaffproSyncDeepEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncDeepEnabled"), Objects.toString(config.getProperty("goaffproSyncDeepEnabled"), "false")));
         config.setProperty("goaffproSyncAssetDownloadEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncAssetDownloadEnabled"), Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true")));
-        config.setProperty("goaffproSyncMaxCallsPerHour", normalizePositiveInteger(Objects.toString(uiSettings.getProperty("goaffproSyncMaxCallsPerHour"), Objects.toString(config.getProperty("goaffproSyncMaxCallsPerHour"), "60")), "60"));
-        config.setProperty("goaffproSyncSlidingWindowEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncSlidingWindowEnabled"), Objects.toString(config.getProperty("goaffproSyncSlidingWindowEnabled"), "true")));
-        config.setProperty("goaffproSyncMinCallSpacingMs", normalizeNonNegativeInteger(Objects.toString(uiSettings.getProperty("goaffproSyncMinCallSpacingMs"), Objects.toString(config.getProperty("goaffproSyncMinCallSpacingMs"), "1500")), "1500"));
         config.setProperty("goaffproSyncDownloadSkipExistingEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncDownloadSkipExistingEnabled"), Objects.toString(config.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true")));
         config.setProperty("goaffproSyncDeltaDownloadsEnabled", Objects.toString(uiSettings.getProperty("goaffproSyncDeltaDownloadsEnabled"), Objects.toString(config.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false")));
         config.setProperty("goaffproSyncDeltaLookbackDays", normalizePositiveInteger(Objects.toString(uiSettings.getProperty("goaffproSyncDeltaLookbackDays"), Objects.toString(config.getProperty("goaffproSyncDeltaLookbackDays"), "14")), "14"));
@@ -9854,9 +9824,6 @@ public class WebUiServer {
         config.setProperty("goaffproSyncHourlyEnabled", Objects.toString(config.getProperty("goaffproSyncHourlyEnabled"), "false").trim().isBlank() ? "false" : Objects.toString(config.getProperty("goaffproSyncHourlyEnabled"), "false").trim());
         config.setProperty("goaffproSyncDeepEnabled", Objects.toString(config.getProperty("goaffproSyncDeepEnabled"), "false").trim().isBlank() ? "false" : Objects.toString(config.getProperty("goaffproSyncDeepEnabled"), "false").trim());
         config.setProperty("goaffproSyncAssetDownloadEnabled", Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true").trim().isBlank() ? "true" : Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true").trim());
-        config.setProperty("goaffproSyncMaxCallsPerHour", normalizePositiveInteger(Objects.toString(config.getProperty("goaffproSyncMaxCallsPerHour"), "60"), "60"));
-        config.setProperty("goaffproSyncSlidingWindowEnabled", Objects.toString(config.getProperty("goaffproSyncSlidingWindowEnabled"), "true").trim().isBlank() ? "true" : Objects.toString(config.getProperty("goaffproSyncSlidingWindowEnabled"), "true").trim());
-        config.setProperty("goaffproSyncMinCallSpacingMs", normalizeNonNegativeInteger(Objects.toString(config.getProperty("goaffproSyncMinCallSpacingMs"), "1500"), "1500"));
         config.setProperty("goaffproSyncDownloadSkipExistingEnabled", Objects.toString(config.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true").trim().isBlank() ? "true" : Objects.toString(config.getProperty("goaffproSyncDownloadSkipExistingEnabled"), "true").trim());
         config.setProperty("goaffproSyncDeltaDownloadsEnabled", Objects.toString(config.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false").trim().isBlank() ? "false" : Objects.toString(config.getProperty("goaffproSyncDeltaDownloadsEnabled"), "false").trim());
         config.setProperty("goaffproSyncDeltaLookbackDays", normalizePositiveInteger(Objects.toString(config.getProperty("goaffproSyncDeltaLookbackDays"), "14"), "14"));

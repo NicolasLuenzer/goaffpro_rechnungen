@@ -26,7 +26,6 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,9 +53,21 @@ public class GoAffProSyncService {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String API_BASE = "https://api.goaffpro.com";
     private static final int DEFAULT_LIMIT = 500;
-    private static final int DEFAULT_CALL_LIMIT_PER_HOUR = 60;
     private static final int DEFAULT_DELTA_LOOKBACK_DAYS = 14;
     private static final long DEFAULT_MIN_FREE_BYTES = 512L * 1024L * 1024L;
+    // Der Sync fragt ohne eigene Pausen ab. GoAffPro erlaubt 240 Anfragen je Minute (Antwort-Header
+    // x-ratelimit-limit); ein kompletter Lauf braucht in der Spitze rund 170 davon, Downloads
+    // zählen mit (gemessen am 16.12.2026). Deshalb nacheinander und nicht parallel. Gewartet wird
+    // nur, wenn GoAffPro selbst ablehnt.
+    private static final int MAX_ATTEMPTS = 4;
+    // Ohne Retry-After müssen die Wiederholungen bis ins nächste Minutenfenster reichen (3 x 20 s),
+    // sonst fehlten die Daten des Endpoints.
+    private static final long RATE_LIMIT_RETRY_MS = 20_000L;
+    // Verlangt GoAffPro eine längere Pause, meldet der Sync den Endpoint als fehlgeschlagen,
+    // statt stundenlang stillzustehen.
+    private static final long MAX_RETRY_WAIT_MS = 120_000L;
+    /** Geschätzte Dauer je Call, solange ein Lauf noch kein eigenes Tempo hat. */
+    private static final double DEFAULT_SECONDS_PER_CALL = 1.0;
     private static final ZoneId BERLIN = ZoneId.of("Europe/Berlin");
     private static final String AFFILIATE_FIELDS = "id,avatar,honorific,date_of_birth,gender,name,first_name,last_name,email,ref_code,company_name,ref_codes,coupon,coupons,phone,website,facebook,twitter,instagram,address_1,address_2,city,state,zip,country,admin_note,extra_1,extra_2,extra_3,group_id,registration_ip,personal_message,payment_method,payment_details,commission,status,last_login,total_referral_earnings,total_network_earnings,total_amount_paid,total_amount_pending,total_other_earnings,number_of_orders,tax_identification_number,login_token,signup_page,comments,tags,approved_at,blocked_at,created_at,updated_at,parent_id,upline_affiliate_id,upline_id,parent_affiliate_id";
     private static final String PAYMENT_FIELDS = "id,affiliate_id,amount,currency,payment_method,payment_details,affiliate_message,admin_note,transactions,status,created_at,updated_at";
@@ -205,9 +216,9 @@ public class GoAffProSyncService {
     // Damit die Endpoint-Helfer ihre Meldungen dem laufenden Lauf zuordnen koennen, ohne dass
     // die Lauf-ID durch vier Helfersignaturen gereicht werden muss.
     private volatile long currentRunId = 0L;
-    // Bleibt nach Laufende absichtlich gesetzt, damit das API-Budget-Gauge weiter die
-    // Calls der letzten Stunde zeigt (die Zeitstempel altern von selbst heraus).
-    private volatile RateBudget currentBudget = null;
+    // Nur gesetzt, solange GoAffPro eine Anfrage abgelehnt hat und der Sync auf den nächsten
+    // Versuch wartet. Die Oberfläche zeigt das an, sonst wirkt der Lauf wie hängengeblieben.
+    private volatile RetryWait retryWait = null;
 
     public Map<String, Object> startAsync(Properties config, String apiKey, String mode) throws Exception {
         String normalizedMode = normalizeMode(mode);
@@ -306,7 +317,6 @@ public class GoAffProSyncService {
         try (Connection connection = connect(db)) {
             long runId = insertDiagnosticRun(connection, run);
             run.runId = runId;
-            RateBudget budget = newRateBudget(config);
             Map<String, EndpointSpec> specsByKey = endpointSpecs("initial", config).stream()
                     .collect(Collectors.toMap(spec -> spec.key, spec -> spec, (a, b) -> a, LinkedHashMap::new));
             for (String endpointKey : selectedEndpointKeys) {
@@ -319,7 +329,7 @@ public class GoAffProSyncService {
                 }
                 run.currentEndpoint = endpoint.displayName;
                 currentDiagnosticRun = run.toStatusMap();
-                List<DiagnosticResult> results = diagnoseEndpoint(endpoint, apiKey, config, budget, run);
+                List<DiagnosticResult> results = diagnoseEndpoint(endpoint, apiKey, config, run);
                 String recommendation = recommendDiagnosticEndpoint(endpoint, results);
                 for (DiagnosticResult result : results) {
                     result.recommendation = recommendation;
@@ -360,10 +370,6 @@ public class GoAffProSyncService {
         payload.put("defaultEndpoints", DEFAULT_DIAGNOSTIC_ENDPOINTS);
         payload.put("estimatedDefaultApiCalls", estimateDiagnosticCalls(DEFAULT_DIAGNOSTIC_ENDPOINTS));
         payload.put("estimatedDefaultMaxApiCalls", estimateDiagnosticCalls(DEFAULT_DIAGNOSTIC_ENDPOINTS) + DEFAULT_DIAGNOSTIC_ENDPOINTS.size());
-        payload.put("callLimitPerHour", callLimitPerHour(config));
-        payload.put("slidingWindowEnabled", slidingWindowEnabled(config));
-        payload.put("minCallSpacingMs", minCallSpacingMs(config));
-        payload.put("budgetCallsRemainingNow", newRateBudget(config).burstAvailableNow());
         if (!Files.exists(db)) {
             payload.put("latestRun", Map.of());
             payload.put("results", List.of());
@@ -419,15 +425,11 @@ public class GoAffProSyncService {
             run.runId = runId;
             currentRunId = runId;
             appendLog(connection, "info", "sync", runId, null, "Lauf gestartet (" + normalizedMode + ").", null);
-            RateBudget budget = newRateBudget(config);
-            currentBudget = budget;
-            run.budget = budget;
             List<EndpointSpec> endpoints = endpointSpecs(normalizedMode, config);
-            run.callLimitPerHour = callLimitPerHour(config);
             run.endpointCount = endpoints.size();
             run.phase = "preflight";
             currentRun = run.toStatusMap();
-            preflightEstimate(connection, endpoints, apiKey, config, budget, run, normalizedMode);
+            preflightEstimate(connection, endpoints, apiKey, config, run, normalizedMode);
             run.phase = "endpoints";
             currentRun = run.toStatusMap();
             String runStartedAt = run.startedAt;
@@ -438,7 +440,7 @@ public class GoAffProSyncService {
                     break;
                 }
                 run.endpointIndex++;
-                EndpointResult endpointResult = syncEndpoint(connection, endpoint, apiKey, normalizedMode, config, budget, runStartedAt, run);
+                EndpointResult endpointResult = syncEndpoint(connection, endpoint, apiKey, normalizedMode, config, runStartedAt, run);
                 run.add(endpointResult);
                 pausiert = endpointResult.pausiert;
                 run.clearCurrentEndpoint();
@@ -447,7 +449,7 @@ public class GoAffProSyncService {
             if (!pausiert && assetDownloadEnabled(config) && (!"delta".equals(normalizedMode) || deltaDownloadsEnabled(config))) {
                 run.phase = "downloads";
                 currentRun = run.toStatusMap();
-                EndpointResult downloaded = downloadLinkedFiles(connection, apiKey, config, budget, normalizedMode);
+                EndpointResult downloaded = downloadLinkedFiles(connection, apiKey, config, normalizedMode);
                 run.add(downloaded);
                 pausiert = downloaded.pausiert;
                 currentRun = run.toStatusMap();
@@ -491,13 +493,13 @@ public class GoAffProSyncService {
     /**
      * Baut die Plan-Zeilen für alle Endpoints und schätzt Datensatz- und Call-Mengen.
      * Stufen: Historie (sync_endpoint_stats) und lokaler Bestand kosten 0 Calls; nur wenn
-     * beides fehlt (typisch: allererster Initialsync), fragen streng budgetierte
+     * beides fehlt (typisch: allererster Initialsync), fragen wenige
      * limit=1-Probes die API — mit Abbruch, sobald der erste Probe kein Total-Feld liefert.
      * Delta-Läufe erhalten bewusst keine Mengen-Schätzung: sie holen nur Neues seit dem
      * Lookback-Datum, historische Gesamtzahlen wären dafür irreführend.
      */
     private void preflightEstimate(Connection connection, List<EndpointSpec> endpoints, String apiKey,
-                                   Properties config, RateBudget budget, SyncRunResult run, String mode) {
+                                   Properties config, SyncRunResult run, String mode) {
         boolean fullMode = "initial".equals(mode) || "deep".equals(mode);
         Map<String, Integer> historySeen = new HashMap<>();
         Map<String, Integer> inventoryCounts = new HashMap<>();
@@ -540,7 +542,7 @@ public class GoAffProSyncService {
                             removeQueryParams(pathForMode(endpoint, mode, config), Set.of("limit", "page", "offset")), 1, 1);
                     EndpointResult probeResult = new EndpointResult(endpoint.key, endpoint.entityType, endpoint.displayName, probePath);
                     try {
-                        JsonNode root = requestJson(probePath, apiKey, budget, probeResult, apiBase(config));
+                        JsonNode root = requestJson(probePath, apiKey, probeResult, apiBase(config));
                         List<JsonNode> items = extractItems(root, endpoint);
                         Integer total = extractTotalCount(root, items.size());
                         if (total != null) {
@@ -548,7 +550,7 @@ public class GoAffProSyncService {
                             source = "probe";
                         } else {
                             // API liefert endpoint-übergreifend einheitlich (k)ein Total —
-                            // weitere Probes wären verschwendetes Budget
+                            // weitere Probes wären verschwendete Anfragen
                             probeUseless = true;
                         }
                     } catch (Exception e) {
@@ -596,18 +598,12 @@ public class GoAffProSyncService {
         payload.put("hourlyEnabled", hourlyEnabled(config));
         payload.put("deepEnabled", deepEnabled(config));
         payload.put("assetDownloadEnabled", assetDownloadEnabled(config));
-        payload.put("callLimitPerHour", callLimitPerHour(config));
         payload.put("deltaLookbackDays", deltaLookbackDays(config));
         payload.put("minFreeBytes", minFreeBytes(config));
         payload.put("usableBytes", resolveDataDir(config).toFile().getUsableSpace());
         payload.put("currentRun", currentRun);
-        Map<String, Object> budgetInfo = new LinkedHashMap<>();
-        RateBudget budget = currentBudget;
-        budgetInfo.put("callLimitPerHour", callLimitPerHour(config));
-        budgetInfo.put("callsUsedLastHour", budget == null ? 0 : budget.callsInLastHour());
-        budgetInfo.put("waitingForBudget", budget != null && budget.isWaiting());
-        budgetInfo.put("nextCallInSeconds", budget == null ? 0L : budget.secondsUntilNextCall());
-        payload.put("budget", budgetInfo);
+        RetryWait wait = retryWait;
+        payload.put("retryWait", wait == null ? null : wait.toMap());
         if (!Files.exists(db)) {
             String emptyStateKey = isSyncEnabled(config) ? "never" : "paused";
             payload.put("stateKey", emptyStateKey);
@@ -1153,12 +1149,12 @@ public class GoAffProSyncService {
     }
 
     private List<DiagnosticResult> diagnoseEndpoint(EndpointSpec endpoint, String apiKey, Properties config,
-                                                    RateBudget budget, DiagnosticRunResult run) {
+                                                    DiagnosticRunResult run) {
         List<DiagnosticResult> results = new ArrayList<>();
         Map<String, Set<String>> seenByFamily = new HashMap<>();
         boolean retriedGatewayTimeout = false;
         for (DiagnosticVariant variant : diagnosticVariants(endpoint)) {
-            DiagnosticResult result = executeDiagnosticVariant(endpoint, variant, apiKey, config, budget, seenByFamily);
+            DiagnosticResult result = executeDiagnosticVariant(endpoint, variant, apiKey, config, seenByFamily);
             results.add(result);
             run.apiCalls += result.apiCalls;
             if (!result.warning.isBlank()) run.warning(endpoint.displayName + "/" + variant.name + ": " + result.warning);
@@ -1166,7 +1162,7 @@ public class GoAffProSyncService {
             if (result.httpCode == 504 && !retriedGatewayTimeout && !"small-limit-25".equals(variant.name)) {
                 retriedGatewayTimeout = true;
                 DiagnosticVariant retry = new DiagnosticVariant("retry-limit-25-after-504", diagnosticSmallLimitPath(endpoint), "small");
-                DiagnosticResult retryResult = executeDiagnosticVariant(endpoint, retry, apiKey, config, budget, seenByFamily);
+                DiagnosticResult retryResult = executeDiagnosticVariant(endpoint, retry, apiKey, config, seenByFamily);
                 results.add(retryResult);
                 run.apiCalls += retryResult.apiCalls;
                 if (!retryResult.warning.isBlank()) run.warning(endpoint.displayName + "/" + retry.name + ": " + retryResult.warning);
@@ -1177,13 +1173,13 @@ public class GoAffProSyncService {
     }
 
     private DiagnosticResult executeDiagnosticVariant(EndpointSpec endpoint, DiagnosticVariant variant, String apiKey,
-                                                      Properties config, RateBudget budget, Map<String, Set<String>> seenByFamily) {
+                                                      Properties config, Map<String, Set<String>> seenByFamily) {
         DiagnosticResult result = new DiagnosticResult(endpoint, variant);
         EndpointResult requestCounter = new EndpointResult("diagnostic_" + endpoint.key, endpoint.entityType, endpoint.displayName, variant.path);
         String apiBase = apiBase(config);
         long started = System.nanoTime();
         try {
-            HttpResponse response = request("GET", variant.path, apiKey, null, budget, requestCounter, 1, apiBase);
+            HttpResponse response = request("GET", variant.path, apiKey, null, requestCounter, 1, apiBase);
             result.apiCalls = requestCounter.apiCalls;
             result.httpCode = response.code;
             result.durationMs = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
@@ -1241,7 +1237,7 @@ public class GoAffProSyncService {
     }
 
     private EndpointResult syncEndpoint(Connection connection, EndpointSpec endpoint, String apiKey, String mode,
-                                        Properties config, RateBudget budget, String runStartedAt, SyncRunResult run) throws Exception {
+                                        Properties config, String runStartedAt, SyncRunResult run) throws Exception {
         String basePath = pathForMode(endpoint, mode, config);
         EndpointResult result = new EndpointResult(endpoint.key, endpoint.entityType, endpoint.displayName, basePath);
         if (endpoint.paginationMode == PaginationMode.SKIP_WITH_WARNING) {
@@ -1283,7 +1279,7 @@ public class GoAffProSyncService {
             currentRun = run.toStatusMap();
             JsonNode root;
             try {
-                root = requestJson(path, apiKey, budget, result, apiBase);
+                root = requestJson(path, apiKey, result, apiBase);
             } catch (Exception e) {
                 result.warning("Endpoint " + endpoint.displayName + " konnte nicht gelesen werden: " + e.getMessage());
                 run.lastWarning = lastOf(result.warnings);
@@ -1365,13 +1361,13 @@ public class GoAffProSyncService {
         }
 
         if (endpoint.fetchGroupMembers && complete) {
-            result.add(syncGroupMembers(connection, apiKey, budget, apiBase));
+            result.add(syncGroupMembers(connection, apiKey, apiBase));
         }
         if (endpoint.fetchAffiliateRelated && complete && ("initial".equals(mode) || "deep".equals(mode))) {
-            result.add(syncAffiliateRelated(connection, apiKey, config, budget, apiBase));
+            result.add(syncAffiliateRelated(connection, apiKey, config, apiBase));
         }
         if (endpoint.fetchAssetFolderContents && complete) {
-            result.add(syncAssetFolderContents(connection, apiKey, budget, apiBase));
+            result.add(syncAssetFolderContents(connection, apiKey, apiBase));
         }
 
         if (complete && ("initial".equals(mode) || "deep".equals(mode))) {
@@ -1382,14 +1378,14 @@ public class GoAffProSyncService {
         return result;
     }
 
-    private EndpointResult syncGroupMembers(Connection connection, String apiKey, RateBudget budget, String apiBase) throws Exception {
+    private EndpointResult syncGroupMembers(Connection connection, String apiKey, String apiBase) throws Exception {
         EndpointResult result = new EndpointResult("groups_members", "group_members", "Gruppenmitglieder", "/v1/admin/groups/{id}/members");
         List<JsonNode> groups = entitiesFromConnection(connection, "groups");
         for (JsonNode group : groups) {
             String groupId = extractStableId(group, "groups");
             if (groupId.isBlank()) continue;
             try {
-                JsonNode root = requestJson("/v1/admin/groups/" + encodePath(groupId) + "/members", apiKey, budget, result, apiBase);
+                JsonNode root = requestJson("/v1/admin/groups/" + encodePath(groupId) + "/members", apiKey, result, apiBase);
                 storeSnapshot(connection, new EndpointSpec("groups_members", "Gruppenmitglieder", "group_members", "/v1/admin/groups/" + groupId + "/members", "members", false, false), 1, root);
                 List<JsonNode> members = extractItems(root, new EndpointSpec("groups_members", "Gruppenmitglieder", "group_members", "", "members", false, false));
                 if (members.isEmpty() && root.isArray()) members = jsonArray(root);
@@ -1410,7 +1406,7 @@ public class GoAffProSyncService {
         return result;
     }
 
-    private EndpointResult syncAffiliateRelated(Connection connection, String apiKey, Properties config, RateBudget budget, String apiBase) throws Exception {
+    private EndpointResult syncAffiliateRelated(Connection connection, String apiKey, Properties config, String apiBase) throws Exception {
         EndpointResult result = new EndpointResult("affiliate_related", "affiliate_related", "Affiliate Detaildaten", "/v1/admin/affiliates/{id}/...");
         List<JsonNode> affiliates = entitiesFromConnection(connection, "affiliates");
         int limit = Math.max(1, intSetting(config, "goaffproSyncAffiliateDetailLimit", 0));
@@ -1434,7 +1430,7 @@ public class GoAffProSyncService {
             for (String sub : List.of("commissions", "coupons", "referral_codes", "tags")) {
                 String path = "/v1/admin/affiliates/" + encodePath(affiliateId) + "/" + sub;
                 try {
-                    JsonNode root = requestJson(path, apiKey, budget, result, apiBase);
+                    JsonNode root = requestJson(path, apiKey, result, apiBase);
                     storeSnapshot(connection, new EndpointSpec("affiliate_" + sub, "Affiliate " + sub, "affiliate_" + sub, path, sub, false, false), 1, root);
                     List<JsonNode> items = extractItems(root, new EndpointSpec("affiliate_" + sub, "Affiliate " + sub, "affiliate_" + sub, path, sub, false, false));
                     if (items.isEmpty()) {
@@ -1459,7 +1455,7 @@ public class GoAffProSyncService {
             }
             try {
                 String path = "/v1/admin/mlm/parents/" + encodePath(affiliateId);
-                JsonNode root = requestJson(path, apiKey, budget, result, apiBase);
+                JsonNode root = requestJson(path, apiKey, result, apiBase);
                 ObjectNode wrapped = MAPPER.createObjectNode();
                 wrapped.put("affiliate_id", affiliateId);
                 wrapped.set("parents", root);
@@ -1472,7 +1468,7 @@ public class GoAffProSyncService {
         return result;
     }
 
-    private EndpointResult syncAssetFolderContents(Connection connection, String apiKey, RateBudget budget, String apiBase) throws Exception {
+    private EndpointResult syncAssetFolderContents(Connection connection, String apiKey, String apiBase) throws Exception {
         EndpointResult result = new EndpointResult("assets_folder_contents", "asset_contents", "Asset-Ordnerinhalte", "/v1/admin/assets/contents/{folderId}");
         List<JsonNode> folders = entitiesFromConnection(connection, "asset_folders");
         for (JsonNode folder : folders) {
@@ -1480,7 +1476,7 @@ public class GoAffProSyncService {
             if (folderId.isBlank()) continue;
             String path = "/v1/admin/assets/contents/" + encodePath(folderId);
             try {
-                JsonNode root = requestJson(path, apiKey, budget, result, apiBase);
+                JsonNode root = requestJson(path, apiKey, result, apiBase);
                 storeSnapshot(connection, new EndpointSpec("assets_folder_contents", "Asset-Ordnerinhalte", "asset_contents", path, "items", false, false), 1, root);
                 List<JsonNode> items = extractItems(root, new EndpointSpec("assets_folder_contents", "Asset-Ordnerinhalte", "asset_contents", path, "items", false, false));
                 int index = 0;
@@ -1499,7 +1495,7 @@ public class GoAffProSyncService {
         return result;
     }
 
-    private EndpointResult downloadLinkedFiles(Connection connection, String apiKey, Properties config, RateBudget budget, String mode) throws Exception {
+    private EndpointResult downloadLinkedFiles(Connection connection, String apiKey, Properties config, String mode) throws Exception {
         EndpointResult result = new EndpointResult("file_downloads", "files", "Datei-/Asset-Downloads", "direct-url-fields");
         Path fileDir = resolveDataDir(config).resolve("goaffpro_files");
         Files.createDirectories(fileDir);
@@ -1521,7 +1517,7 @@ public class GoAffProSyncService {
                     break typen;
                 }
                 try {
-                    DownloadedFile downloaded = downloadFile(url, apiKey, fileDir.resolve(entityType), entity.externalId, budget, result);
+                    DownloadedFile downloaded = downloadFile(url, apiKey, fileDir.resolve(entityType), entity.externalId, result);
                     updateEntityFile(connection, entityType, entity.externalId, downloaded);
                     result.downloaded++;
                     result.fileBytes += downloaded.size;
@@ -1537,8 +1533,8 @@ public class GoAffProSyncService {
     // Bewusst ohne Kurzform mit fest verdrahteter Produktions-URL: die Unter-Syncs hatten sie
     // benutzt und dabei goaffproSyncApiBase umgangen - in Tests gingen die Aufrufe dadurch an
     // die echte GoAffPro-API. Die Basis wird deshalb immer durchgereicht.
-    private JsonNode requestJson(String path, String apiKey, RateBudget budget, EndpointResult result, String apiBase) throws Exception {
-        HttpResponse response = request("GET", path, apiKey, null, budget, result, 4, apiBase);
+    private JsonNode requestJson(String path, String apiKey, EndpointResult result, String apiBase) throws Exception {
+        HttpResponse response = request("GET", path, apiKey, null, result, MAX_ATTEMPTS, apiBase);
         if (response.code < 200 || response.code >= 300) {
             throw new IOException("GoAffPro API Fehler (" + response.code + "): " + trim(response.body, 500));
         }
@@ -1546,13 +1542,7 @@ public class GoAffProSyncService {
     }
 
     private HttpResponse request(String method, String pathOrUrl, String apiKey, String body,
-                                 RateBudget budget, EndpointResult result) throws Exception {
-        return request(method, pathOrUrl, apiKey, body, budget, result, 4, API_BASE);
-    }
-
-    private HttpResponse request(String method, String pathOrUrl, String apiKey, String body,
-                                 RateBudget budget, EndpointResult result, int maxAttempts, String apiBase) throws Exception {
-        budget.beforeCall();
+                                 EndpointResult result, int maxAttempts, String apiBase) throws Exception {
         String normalizedApiBase = Objects.toString(apiBase, API_BASE).trim();
         if (normalizedApiBase.isBlank()) normalizedApiBase = API_BASE;
         String urlText = pathOrUrl.startsWith("http") ? pathOrUrl : normalizedApiBase + pathOrUrl;
@@ -1577,28 +1567,43 @@ public class GoAffProSyncService {
             InputStream stream = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
             String responseBody = stream == null ? "" : new String(stream.readAllBytes(), StandardCharsets.UTF_8);
             result.apiCalls++;
-            if ((code == 429 || code >= 500) && attempts < maxAttempts) {
-                long waitMs = retryAfterMillis(connection.getHeaderField("Retry-After"), attempts);
-                Thread.sleep(waitMs);
-                continue;
-            }
+            if (waitForRetry(connection, code, attempts, maxAttempts)) continue;
             return new HttpResponse(code, responseBody);
         }
     }
 
-    private DownloadedFile downloadFile(String url, String apiKey, Path targetDir, String externalId,
-                                        RateBudget budget, EndpointResult result) throws Exception {
-        budget.beforeCall();
-        Files.createDirectories(targetDir);
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setRequestMethod("GET");
-        connection.setConnectTimeout(30000);
-        connection.setReadTimeout(120000);
-        if (url.startsWith(API_BASE)) {
-            connection.setRequestProperty("x-goaffpro-access-token", apiKey);
+    /** Wartet nach einer Ablehnung auf den nächsten Versuch; false, wenn es keinen mehr gibt. */
+    private boolean waitForRetry(HttpURLConnection connection, int code, int attempts, int maxAttempts) throws InterruptedException {
+        if ((code != 429 && code < 500) || attempts >= maxAttempts) return false;
+        long waitMs = retryWaitMillis(code, connection.getHeaderField("Retry-After"), attempts);
+        if (waitMs > MAX_RETRY_WAIT_MS) return false;
+        retryWait = new RetryWait(code, System.currentTimeMillis() + waitMs);
+        try {
+            Thread.sleep(waitMs);
+        } finally {
+            retryWait = null;
         }
-        int code = connection.getResponseCode();
-        result.apiCalls++;
+        return true;
+    }
+
+    private DownloadedFile downloadFile(String url, String apiKey, Path targetDir, String externalId,
+                                        EndpointResult result) throws Exception {
+        Files.createDirectories(targetDir);
+        HttpURLConnection connection;
+        int code;
+        int attempts = 0;
+        do {
+            attempts++;
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(30000);
+            connection.setReadTimeout(120000);
+            if (url.startsWith(API_BASE)) {
+                connection.setRequestProperty("x-goaffpro-access-token", apiKey);
+            }
+            code = connection.getResponseCode();
+            result.apiCalls++;
+        } while (code == 429 && waitForRetry(connection, code, attempts, MAX_ATTEMPTS));
         if (code < 200 || code >= 300) {
             InputStream err = connection.getErrorStream();
             String body = err == null ? "" : new String(err.readAllBytes(), StandardCharsets.UTF_8);
@@ -2916,28 +2921,12 @@ public class GoAffProSyncService {
         return Boolean.parseBoolean(Objects.toString(config.getProperty("goaffproSyncAssetDownloadEnabled"), "true"));
     }
 
-    private static int callLimitPerHour(Properties config) {
-        return Math.max(10, intSetting(config, "goaffproSyncMaxCallsPerHour", DEFAULT_CALL_LIMIT_PER_HOUR));
-    }
-
-    private static long minCallSpacingMs(Properties config) {
-        return Math.max(0, Math.min(60_000, intSetting(config, "goaffproSyncMinCallSpacingMs", 1500)));
-    }
-
-    private static boolean slidingWindowEnabled(Properties config) {
-        return boolSetting(config, "goaffproSyncSlidingWindowEnabled", true);
-    }
-
     private static boolean downloadSkipExistingEnabled(Properties config) {
         return boolSetting(config, "goaffproSyncDownloadSkipExistingEnabled", true);
     }
 
     private static boolean deltaDownloadsEnabled(Properties config) {
         return boolSetting(config, "goaffproSyncDeltaDownloadsEnabled", false);
-    }
-
-    private static RateBudget newRateBudget(Properties config) {
-        return new RateBudget(callLimitPerHour(config), minCallSpacingMs(config), slidingWindowEnabled(config));
     }
 
     private static String apiBase(Properties config) {
@@ -3149,14 +3138,15 @@ public class GoAffProSyncService {
         return safe.length() <= max ? safe : safe.substring(0, max) + "...";
     }
 
-    private static long retryAfterMillis(String retryAfter, int attempts) {
+    /** Vorgabe von GoAffPro, sonst 20 s bei 429 und 2/4/8 s bei Serverfehlern. */
+    static long retryWaitMillis(int httpCode, String retryAfter, int attempts) {
         try {
             if (retryAfter != null && !retryAfter.isBlank()) {
                 return Math.max(1000L, Long.parseLong(retryAfter.trim()) * 1000L);
             }
         } catch (Exception ignored) {
         }
-        return Math.min(60000L, 1000L * (1L << attempts));
+        return httpCode == 429 ? RATE_LIMIT_RETRY_MS : 1000L * (1L << attempts);
     }
 
     private static String extensionFromUrl(String url) {
@@ -3216,105 +3206,12 @@ public class GoAffProSyncService {
     private record StoredEntity(String externalId, JsonNode rawJson, String filePath) {
     }
 
-    static class RateBudget {
-        private final int callLimitPerHour;
-        private final long minSpacingMs;
-        private final long legacyDelayMs;
-        private final boolean slidingWindow;
-        // Das Stundenfenster ist bewusst prozessglobal (static): RateBudget wird pro Lauf neu
-        // erzeugt, aber die API-Rate gilt über Lauf- und Diagnose-Grenzen hinweg. Eigener
-        // Monitor, weil beforeCall() unter dem this-Monitor schläft und die Status-Getter
-        // davon nicht blockiert werden dürfen.
-        private static final ArrayDeque<Long> SHARED_CALL_TIMES = new ArrayDeque<>();
-        private static volatile long lastCallAt = 0L;
-        private volatile boolean waiting;
-        private volatile long nextCallAtMillis;
-
-        RateBudget(int callLimitPerHour) {
-            this(callLimitPerHour, 0L, false);
-        }
-
-        RateBudget(int callLimitPerHour, long minSpacingMs, boolean slidingWindow) {
-            this.callLimitPerHour = Math.max(1, callLimitPerHour);
-            long perCallInterval = Math.round(3600000.0 / this.callLimitPerHour);
-            this.minSpacingMs = Math.max(0L, Math.min(minSpacingMs, perCallInterval));
-            this.legacyDelayMs = Math.max(250L, perCallInterval);
-            this.slidingWindow = slidingWindow;
-        }
-
-        synchronized void beforeCall() throws InterruptedException {
-            // Schleife: nach dem Sleep kann ein anderer Thread (Diagnose) das Fenster gefüllt haben
-            while (true) {
-                long now = System.currentTimeMillis();
-                long wait;
-                if (slidingWindow) {
-                    wait = 0L;
-                    synchronized (SHARED_CALL_TIMES) {
-                        pruneOldCalls(now);
-                        if (SHARED_CALL_TIMES.size() >= callLimitPerHour) {
-                            wait = SHARED_CALL_TIMES.peekFirst() + 3_600_000L - now;
-                        }
-                    }
-                    wait = Math.max(wait, lastCallAt + minSpacingMs - now);
-                } else {
-                    wait = lastCallAt + legacyDelayMs - now;
-                }
-                if (wait <= 0) break;
-                nextCallAtMillis = now + wait;
-                waiting = true;
-                try {
-                    Thread.sleep(wait);
-                } finally {
-                    waiting = false;
-                }
-            }
-            long stamp = System.currentTimeMillis();
-            lastCallAt = stamp;
-            synchronized (SHARED_CALL_TIMES) {
-                SHARED_CALL_TIMES.addLast(stamp);
-                pruneOldCalls(stamp);
-            }
-        }
-
-        private static void pruneOldCalls(long now) {
-            while (!SHARED_CALL_TIMES.isEmpty() && SHARED_CALL_TIMES.peekFirst() < now - 3_600_000L) {
-                SHARED_CALL_TIMES.pollFirst();
-            }
-        }
-
-        int callsInLastHour() {
-            synchronized (SHARED_CALL_TIMES) {
-                pruneOldCalls(System.currentTimeMillis());
-                return SHARED_CALL_TIMES.size();
-            }
-        }
-
-        int burstAvailableNow() {
-            return Math.max(0, callLimitPerHour - callsInLastHour());
-        }
-
-        long minSpacingMs() {
-            return minSpacingMs;
-        }
-
-        boolean isSlidingWindow() {
-            return slidingWindow;
-        }
-
-        boolean isWaiting() {
-            return waiting;
-        }
-
-        long secondsUntilNextCall() {
-            if (!waiting) return 0L;
-            return Math.max(0L, Math.round((nextCallAtMillis - System.currentTimeMillis()) / 1000.0));
-        }
-
-        static void clearWindowForTests() {
-            synchronized (SHARED_CALL_TIMES) {
-                SHARED_CALL_TIMES.clear();
-            }
-            lastCallAt = 0L;
+    /** GoAffPro hat mit httpCode abgelehnt; der nächste Versuch folgt zum Zeitpunkt untilMillis. */
+    private record RetryWait(int httpCode, long untilMillis) {
+        Map<String, Object> toMap() {
+            return Map.of(
+                    "httpCode", httpCode,
+                    "seconds", Math.max(0L, Math.round((untilMillis - System.currentTimeMillis()) / 1000.0)));
         }
     }
 
@@ -3423,8 +3320,6 @@ public class GoAffProSyncService {
         String phase = "starting";
         int endpointIndex;
         int endpointCount;
-        int callLimitPerHour = DEFAULT_CALL_LIMIT_PER_HOUR;
-        RateBudget budget;
         long expectedTotalRecords = -1;
         boolean totalsKnown;
         int estimatedTotalCalls = -1;
@@ -3504,10 +3399,10 @@ public class GoAffProSyncService {
             estimatedTotalCalls = callsKnown ? calls : -1;
         }
 
-        /** Burst-ETA: freie Calls im Stundenfenster laufen im Spacing-Takt, der Rest im Fenstertakt. */
-        private static long burstEta(long calls, int burst, double spacingSec, double windowSec) {
-            if (calls <= burst) return Math.round(calls * spacingSec);
-            return Math.round(burst * spacingSec + (calls - burst) * windowSec);
+        /** Restzeit nach dem bisherigen Tempo dieses Laufs (Antwortzeit plus Speichern). */
+        static long etaSeconds(int remainingCalls, int callsDone, double elapsedSeconds) {
+            double secondsPerCall = callsDone > 0 ? elapsedSeconds / callsDone : DEFAULT_SECONDS_PER_CALL;
+            return Math.round(remainingCalls * secondsPerCall);
         }
 
         void markPendingEndpointsSkipped() {
@@ -3620,25 +3515,17 @@ public class GoAffProSyncService {
             row.put("processedRecords", seen);
             row.put("estimatedTotalCalls", estimatedTotalCalls);
             boolean runningStatus = "running".equals(status);
-            int remainingCalls = estimatedTotalCalls > 0 ? Math.max(0, estimatedTotalCalls - apiCalls) : -1;
+            // apiCalls zählt nur abgeschlossene Endpoints, der laufende kommt dazu
+            int callsDone = apiCalls + currentEndpointApiCalls;
+            int remainingCalls = estimatedTotalCalls > 0 ? Math.max(0, estimatedTotalCalls - callsDone) : -1;
             row.put("estimatedRemainingCalls", remainingCalls);
             if (remainingCalls >= 0 && runningStatus) {
-                double windowSecondsPerCall = Math.max(0.25, 3600.0 / Math.max(1, callLimitPerHour));
+                double elapsedSeconds = Duration.between(Instant.parse(startedAt), Instant.now()).toMillis() / 1000.0;
                 int remainingEndpoints = Math.max(0, endpointCount - endpointIndex + 1);
+                long etaSeconds = etaSeconds(remainingCalls, callsDone, elapsedSeconds);
                 // 504-Retry-Marge: ein zusätzlicher Call je verbleibendem Endpoint,
                 // analog zur Diagnose-Schätzung (estimatedDefaultMaxApiCalls)
-                long etaSeconds;
-                long etaMaxSeconds;
-                RateBudget budgetRef = budget;
-                if (budgetRef != null && budgetRef.isSlidingWindow()) {
-                    double spacingSec = Math.max(0.3, budgetRef.minSpacingMs() / 1000.0);
-                    int burst = budgetRef.burstAvailableNow();
-                    etaSeconds = burstEta(remainingCalls, burst, spacingSec, windowSecondsPerCall);
-                    etaMaxSeconds = burstEta(remainingCalls + remainingEndpoints, burst, spacingSec, windowSecondsPerCall);
-                } else {
-                    etaSeconds = Math.round(remainingCalls * windowSecondsPerCall);
-                    etaMaxSeconds = Math.round((remainingCalls + remainingEndpoints) * windowSecondsPerCall);
-                }
+                long etaMaxSeconds = etaSeconds(remainingCalls + remainingEndpoints, callsDone, elapsedSeconds);
                 row.put("etaSeconds", etaSeconds);
                 row.put("etaMaxSeconds", etaMaxSeconds);
                 row.put("etaAt", Instant.now().plusSeconds(etaSeconds).toString());

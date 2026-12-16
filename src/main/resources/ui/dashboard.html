@@ -1294,17 +1294,8 @@
                     <label><input id="goaffproSyncAssetDownloadEnabled" type="checkbox" checked /> Dateien und Assets herunterladen</label>
                   </div>
                   <div class="toolbar">
-                    <label for="goaffproSyncMaxCallsPerHour">API-Call-Limit/Stunde:</label>
-                    <input id="goaffproSyncMaxCallsPerHour" type="number" min="10" step="10" style="max-width:140px" />
                     <label for="goaffproSyncDeltaLookbackDays">Delta-Lookback Tage:</label>
                     <input id="goaffproSyncDeltaLookbackDays" type="number" min="1" step="1" style="max-width:120px" />
-                  </div>
-                  <div class="toolbar">
-                    <label><input id="goaffproSyncSlidingWindowEnabled" type="checkbox" checked /> Gleitendes Stunden-Budget (Calls sofort, solange Budget frei)</label>
-                  </div>
-                  <div class="toolbar">
-                    <label for="goaffproSyncMinCallSpacingMs">Min. Abstand zwischen Calls (ms):</label>
-                    <input id="goaffproSyncMinCallSpacingMs" type="number" min="0" step="100" style="max-width:140px" />
                   </div>
                   <div class="toolbar">
                     <label><input id="goaffproSyncDeltaDownloadsEnabled" type="checkbox" /> Delta: Datei-Downloads prüfen</label>
@@ -2690,7 +2681,7 @@
           </div>
           <span class="sync-state-badge ${cls}">${escapeHtml(state)}</span>
         </div>
-        <div class="settings-hint">Automatik: stündlich ${data.hourlyEnabled ? 'aktiv' : 'aus'}, Deep-Check ${data.deepEnabled ? 'aktiv' : 'aus'}, Asset-Downloads ${data.assetDownloadEnabled ? 'aktiv' : 'aus'}, API-Budget ${escapeHtml(String(data.callLimitPerHour || '-'))} Calls/Stunde.</div>
+        <div class="settings-hint">Automatik: stündlich ${data.hourlyEnabled ? 'aktiv' : 'aus'}, Deep-Check ${data.deepEnabled ? 'aktiv' : 'aus'}, Asset-Downloads ${data.assetDownloadEnabled ? 'aktiv' : 'aus'}.</div>
       `;
       kpis.innerHTML = [
         ['Datensätze lokal', data.entityCount || 0],
@@ -2951,6 +2942,14 @@
       return 'Initialsync';
     }
 
+    // Der Sync wartet nur, wenn GoAffPro eine Anfrage ablehnt. Ohne Hinweis sähe das nach Stillstand aus.
+    function syncRetryWaitText(wait) {
+      const reason = Number(wait.httpCode) === 429
+        ? 'GoAffPro meldet „zu viele Anfragen“'
+        : `GoAffPro antwortet mit HTTP ${wait.httpCode}`;
+      return `${reason} – nächster Versuch in ~${wait.seconds} s`;
+    }
+
     function renderSyncProgress(data) {
       const card = document.getElementById('syncProgressCard');
       if (!card) return;
@@ -2961,7 +2960,6 @@
         return;
       }
       card.style.display = '';
-      const budget = data.budget || {};
       const planned = Array.isArray(run.plannedEndpoints) ? run.plannedEndpoints : [];
       const percent = Number(run.progressPercent);
       const determinate = Number.isFinite(percent) && percent >= 0;
@@ -2990,11 +2988,8 @@
         parts.push('Restmenge noch unbekannt');
       }
 
-      const callsUsed = Number(budget.callsUsedLastHour || 0);
-      const callLimit = Math.max(1, Number(budget.callLimitPerHour || 60));
-      const budgetPct = Math.min(100, Math.round((callsUsed / callLimit) * 100));
-      const waitingBadge = budget.waitingForBudget
-        ? ` <span class="sync-state-badge warning">Wartet auf API-Budget – nächster Call in ~${escapeHtml(String(budget.nextCallInSeconds || 0))} s</span>`
+      const waitingBadge = data.retryWait
+        ? `<div class="settings-hint"><span class="sync-state-badge warning">${escapeHtml(syncRetryWaitText(data.retryWait))}</span></div>`
         : '';
 
       const sourceLabels = { api: 'API-Total', probe: 'API-Probe', history: 'letzter Lauf', inventory: 'lokaler Bestand' };
@@ -3031,8 +3026,7 @@
         </div>
         <div class="sync-bar large${determinate ? '' : ' indeterminate'}"><span style="width:${determinate ? Math.max(2, percent) : 30}%"></span></div>
         ${etaText ? `<div class="sync-progress-eta">${escapeHtml(etaText)}</div>` : ''}
-        <div class="settings-hint">API-Budget: ${escapeHtml(String(callsUsed))} / ${escapeHtml(String(callLimit))} Calls in der letzten Stunde${waitingBadge}</div>
-        <div class="sync-bar"><span style="width:${budgetPct}%"></span></div>
+        ${waitingBadge}
         ${endpointItems ? `<div class="sync-progress-grid">${endpointItems}</div>` : ''}
       `;
     }
@@ -3241,16 +3235,7 @@
       const maxCalls = data && data.estimatedDefaultMaxApiCalls && data.defaultEndpoints
         ? Math.round(Number(data.estimatedDefaultMaxApiCalls || 0) / Math.max(1, data.defaultEndpoints.length)) * selectedCount
         : baseCalls + selectedCount;
-      const callLimit = Math.max(1, Number(data.callLimitPerHour || 60));
-      const sliding = data.slidingWindowEnabled !== false;
-      const burst = Number.isFinite(Number(data.budgetCallsRemainingNow)) ? Number(data.budgetCallsRemainingNow) : callLimit;
-      const spacingSec = Math.max(0.3, Number(data.minCallSpacingMs || 0) / 1000);
-      const windowSec = 3600 / callLimit;
-      const estimatedSeconds = sliding
-        ? (maxCalls <= burst ? maxCalls * spacingSec : burst * spacingSec + (maxCalls - burst) * windowSec)
-        : maxCalls * windowSec;
-      const durationText = estimatedSeconds < 90 ? `${Math.max(1, Math.ceil(estimatedSeconds))} Sek.` : `${Math.ceil(estimatedSeconds / 60)} Min.`;
-      estimate.textContent = `Geschätzte API-Calls: ${baseCalls} Basis, bis ${maxCalls} mit 504-Retry; bei ${callLimit}/Stunde aktuell ca. ${durationText}`;
+      estimate.textContent = `Geschätzte API-Calls: ${baseCalls} Basis, bis ${maxCalls} mit 504-Retry`;
       const currentRun = data.currentRun || {};
       const latestRun = data.latestRun || {};
       const running = data.running === true || currentRun.status === 'running';
@@ -4482,12 +4467,9 @@
       const syncHourlyInput = document.getElementById('goaffproSyncHourlyEnabled');
       const syncDeepInput = document.getElementById('goaffproSyncDeepEnabled');
       const syncAssetInput = document.getElementById('goaffproSyncAssetDownloadEnabled');
-      const syncMaxCallsInput = document.getElementById('goaffproSyncMaxCallsPerHour');
       const syncLookbackInput = document.getElementById('goaffproSyncDeltaLookbackDays');
       const syncMinFreeInput = document.getElementById('goaffproSyncMinFreeBytes');
       const syncDataPathInput = document.getElementById('goaffproSyncDataPath');
-      const syncSlidingWindowInput = document.getElementById('goaffproSyncSlidingWindowEnabled');
-      const syncMinSpacingInput = document.getElementById('goaffproSyncMinCallSpacingMs');
       const syncDeltaDownloadsInput = document.getElementById('goaffproSyncDeltaDownloadsEnabled');
       const syncDownloadSkipInput = document.getElementById('goaffproSyncDownloadSkipExistingEnabled');
       const syncDbPathHint = document.getElementById('goaffproSyncDbPathHint');
@@ -4543,12 +4525,9 @@
         if (syncHourlyInput) syncHourlyInput.checked = data.goaffproSyncHourlyEnabled === true;
         if (syncDeepInput) syncDeepInput.checked = data.goaffproSyncDeepEnabled === true;
         if (syncAssetInput) syncAssetInput.checked = data.goaffproSyncAssetDownloadEnabled !== false;
-        if (syncMaxCallsInput) syncMaxCallsInput.value = data.goaffproSyncMaxCallsPerHour || '60';
         if (syncLookbackInput) syncLookbackInput.value = data.goaffproSyncDeltaLookbackDays || '14';
         if (syncMinFreeInput) syncMinFreeInput.value = data.goaffproSyncMinFreeBytes || '536870912';
         if (syncDataPathInput) syncDataPathInput.value = data.goaffproSyncDataPath || '';
-        if (syncSlidingWindowInput) syncSlidingWindowInput.checked = data.goaffproSyncSlidingWindowEnabled !== false;
-        if (syncMinSpacingInput) syncMinSpacingInput.value = data.goaffproSyncMinCallSpacingMs || '1500';
         if (syncDeltaDownloadsInput) syncDeltaDownloadsInput.checked = data.goaffproSyncDeltaDownloadsEnabled === true;
         if (syncDownloadSkipInput) syncDownloadSkipInput.checked = data.goaffproSyncDownloadSkipExistingEnabled !== false;
         if (syncDbPathHint) syncDbPathHint.textContent = `SQLite-Datenbank: ${data.goaffproSyncDbPath || '-'}`;
@@ -4596,12 +4575,9 @@
       const syncHourlyInput = document.getElementById('goaffproSyncHourlyEnabled');
       const syncDeepInput = document.getElementById('goaffproSyncDeepEnabled');
       const syncAssetInput = document.getElementById('goaffproSyncAssetDownloadEnabled');
-      const syncMaxCallsInput = document.getElementById('goaffproSyncMaxCallsPerHour');
       const syncLookbackInput = document.getElementById('goaffproSyncDeltaLookbackDays');
       const syncMinFreeInput = document.getElementById('goaffproSyncMinFreeBytes');
       const syncDataPathInput = document.getElementById('goaffproSyncDataPath');
-      const syncSlidingWindowInput = document.getElementById('goaffproSyncSlidingWindowEnabled');
-      const syncMinSpacingInput = document.getElementById('goaffproSyncMinCallSpacingMs');
       const syncDeltaDownloadsInput = document.getElementById('goaffproSyncDeltaDownloadsEnabled');
       const syncDownloadSkipInput = document.getElementById('goaffproSyncDownloadSkipExistingEnabled');
       const syncDbPathHint = document.getElementById('goaffproSyncDbPathHint');
@@ -4637,12 +4613,9 @@
           goaffproSyncHourlyEnabled: !!syncHourlyInput?.checked,
           goaffproSyncDeepEnabled: !!syncDeepInput?.checked,
           goaffproSyncAssetDownloadEnabled: syncAssetInput ? syncAssetInput.checked : true,
-          goaffproSyncMaxCallsPerHour: syncMaxCallsInput?.value || '60',
           goaffproSyncDeltaLookbackDays: syncLookbackInput?.value || '14',
           goaffproSyncMinFreeBytes: syncMinFreeInput?.value || '536870912',
           goaffproSyncDataPath: syncDataPathInput?.value || '',
-          goaffproSyncSlidingWindowEnabled: syncSlidingWindowInput ? syncSlidingWindowInput.checked : true,
-          goaffproSyncMinCallSpacingMs: syncMinSpacingInput?.value || '1500',
           goaffproSyncDeltaDownloadsEnabled: !!syncDeltaDownloadsInput?.checked,
           goaffproSyncDownloadSkipExistingEnabled: syncDownloadSkipInput ? syncDownloadSkipInput.checked : true,
           eInvoiceEnabled: !!document.getElementById('eInvoiceEnabled')?.checked,
@@ -4719,12 +4692,9 @@
         if (syncHourlyInput) syncHourlyInput.checked = data.goaffproSyncHourlyEnabled === true;
         if (syncDeepInput) syncDeepInput.checked = data.goaffproSyncDeepEnabled === true;
         if (syncAssetInput) syncAssetInput.checked = data.goaffproSyncAssetDownloadEnabled !== false;
-        if (syncMaxCallsInput) syncMaxCallsInput.value = data.goaffproSyncMaxCallsPerHour || '60';
         if (syncLookbackInput) syncLookbackInput.value = data.goaffproSyncDeltaLookbackDays || '14';
         if (syncMinFreeInput) syncMinFreeInput.value = data.goaffproSyncMinFreeBytes || '536870912';
         if (syncDataPathInput) syncDataPathInput.value = data.goaffproSyncDataPath || '';
-        if (syncSlidingWindowInput) syncSlidingWindowInput.checked = data.goaffproSyncSlidingWindowEnabled !== false;
-        if (syncMinSpacingInput) syncMinSpacingInput.value = data.goaffproSyncMinCallSpacingMs || '1500';
         if (syncDeltaDownloadsInput) syncDeltaDownloadsInput.checked = data.goaffproSyncDeltaDownloadsEnabled === true;
         if (syncDownloadSkipInput) syncDownloadSkipInput.checked = data.goaffproSyncDownloadSkipExistingEnabled !== false;
         if (syncDbPathHint) syncDbPathHint.textContent = `SQLite-Datenbank: ${data.goaffproSyncDbPath || '-'}`;
@@ -4996,12 +4966,9 @@
         goaffproSyncHourlyEnabled: !!document.getElementById('goaffproSyncHourlyEnabled')?.checked,
         goaffproSyncDeepEnabled: !!document.getElementById('goaffproSyncDeepEnabled')?.checked,
         goaffproSyncAssetDownloadEnabled: !!document.getElementById('goaffproSyncAssetDownloadEnabled')?.checked,
-        goaffproSyncMaxCallsPerHour: (document.getElementById('goaffproSyncMaxCallsPerHour')?.value || '60').trim(),
         goaffproSyncDeltaLookbackDays: (document.getElementById('goaffproSyncDeltaLookbackDays')?.value || '14').trim(),
         goaffproSyncMinFreeBytes: (document.getElementById('goaffproSyncMinFreeBytes')?.value || '536870912').trim(),
         goaffproSyncDataPath: (document.getElementById('goaffproSyncDataPath')?.value || '').trim(),
-        goaffproSyncSlidingWindowEnabled: !!document.getElementById('goaffproSyncSlidingWindowEnabled')?.checked,
-        goaffproSyncMinCallSpacingMs: (document.getElementById('goaffproSyncMinCallSpacingMs')?.value || '1500').trim(),
         goaffproSyncDeltaDownloadsEnabled: !!document.getElementById('goaffproSyncDeltaDownloadsEnabled')?.checked,
         goaffproSyncDownloadSkipExistingEnabled: !!document.getElementById('goaffproSyncDownloadSkipExistingEnabled')?.checked,
         eInvoiceEnabled: !!document.getElementById('eInvoiceEnabled')?.checked,
@@ -5067,7 +5034,7 @@
     }
 
     function wireSettingsDirtyTracking() {
-      const ids = ['lastImportedSelect','goaffproAPIKey','contactEmail','smtpHost','smtpPort','smtpUsername','smtpPassword','emailBcc','accountingEmail','sendEmailsEnabled','emailRecipientContact','emailRecipientAdvisor','eInvoiceEnabled','includeEInvoiceArtifacts','eInvoiceBuyerName','eInvoiceBuyerStreet','eInvoiceBuyerZip','eInvoiceBuyerCity','eInvoiceBuyerCountry','eInvoiceBuyerVatId','eInvoiceBuyerTaxNumber','eInvoiceBankIban','eInvoiceBankBic','eInvoiceBankAccountHolder','eInvoicePaymentTerms','leaderWeeklyMailSchedulerEnabled','leaderWeeklyMailProductionEnabled','leaderWeeklyMailScheduleDay','leaderWeeklyMailScheduleTime','goaffproSyncEnabled','goaffproSyncHourlyEnabled','goaffproSyncDeepEnabled','goaffproSyncAssetDownloadEnabled','goaffproSyncMaxCallsPerHour','goaffproSyncDeltaLookbackDays','goaffproSyncMinFreeBytes','goaffproSyncDataPath','goaffproSyncSlidingWindowEnabled','goaffproSyncMinCallSpacingMs','goaffproSyncDeltaDownloadsEnabled','goaffproSyncDownloadSkipExistingEnabled','nachweisFirmenname','rechnungCutoffDate','legacyBuyerName','legacyBuyerStreet','legacyBuyerZip','legacyBuyerCity','legacyBuyerCountry','legacyBuyerVatId','legacyBuyerTaxNumber','legacyNachweisFirmenname'];
+      const ids = ['lastImportedSelect','goaffproAPIKey','contactEmail','smtpHost','smtpPort','smtpUsername','smtpPassword','emailBcc','accountingEmail','sendEmailsEnabled','emailRecipientContact','emailRecipientAdvisor','eInvoiceEnabled','includeEInvoiceArtifacts','eInvoiceBuyerName','eInvoiceBuyerStreet','eInvoiceBuyerZip','eInvoiceBuyerCity','eInvoiceBuyerCountry','eInvoiceBuyerVatId','eInvoiceBuyerTaxNumber','eInvoiceBankIban','eInvoiceBankBic','eInvoiceBankAccountHolder','eInvoicePaymentTerms','leaderWeeklyMailSchedulerEnabled','leaderWeeklyMailProductionEnabled','leaderWeeklyMailScheduleDay','leaderWeeklyMailScheduleTime','goaffproSyncEnabled','goaffproSyncHourlyEnabled','goaffproSyncDeepEnabled','goaffproSyncAssetDownloadEnabled','goaffproSyncDeltaLookbackDays','goaffproSyncMinFreeBytes','goaffproSyncDataPath','goaffproSyncDeltaDownloadsEnabled','goaffproSyncDownloadSkipExistingEnabled','nachweisFirmenname','rechnungCutoffDate','legacyBuyerName','legacyBuyerStreet','legacyBuyerZip','legacyBuyerCity','legacyBuyerCountry','legacyBuyerVatId','legacyBuyerTaxNumber','legacyNachweisFirmenname'];
       ids.forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
